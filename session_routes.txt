@@ -1,0 +1,53 @@
+async function authenticate(req, res, next) {
+    try {
+        const header = req.headers.authorization || '';
+        const token = header.startsWith('Bearer ')
+            ? header.slice(7)
+            : '';
+
+        if (!/^[a-f0-9]{64}$/.test(token)) {
+            return res.status(401).json({ error: 'Unauthorized' });
+        }
+
+        const hash = crypto.createHash('sha256')
+            .update(token).digest('hex');
+
+        const result = await pool.query(
+            `SELECT u.id, u.phone_e164, u.username,
+                    u.display_name, u.about, u.is_verified
+             FROM sessions s
+             JOIN users u ON u.id = s.user_id
+             WHERE s.token_hash = $1
+             AND s.expires_at > NOW()`,
+            [hash]
+        );
+
+        if (!result.rows.length) {
+            return res.status(401).json({ error: 'Session expired' });
+        }
+
+        req.user = result.rows[0];
+        req.tokenHash = hash;
+        next();
+
+    } catch (error) {
+        res.status(500).json({ error: 'Server error' });
+    }
+}
+
+app.get('/api/auth/me', authenticate, (req, res) => {
+    res.json({ success: true, user: req.user });
+});
+
+app.post('/api/auth/logout', authenticate, async (req, res) => {
+    try {
+        await pool.query(
+            'DELETE FROM sessions WHERE token_hash = $1',
+            [req.tokenHash]
+        );
+
+        res.json({ success: true });
+    } catch {
+        res.status(500).json({ error: 'Server error' });
+    }
+});
