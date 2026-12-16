@@ -644,23 +644,29 @@ app.put('/api/profile', authenticate, async (req, res) => {
         ? req.body.displayName.trim() : null;
     const about = typeof req.body.about === 'string'
         ? req.body.about.trim() : null;
+    const username = typeof req.body.username === 'string'
+        ? req.body.username.trim().replace(/^@/, '').toLowerCase()
+        : null;
 
-    if (displayName === null || about === null) {
+    if (displayName === null || about === null || username === null) {
         return res.status(400).json({ error: 'Invalid profile data' });
     }
 
     if (displayName.length < 1 || displayName.length > 50 ||
-        about.length > 300) {
-        return res.status(400).json({ error: 'Profile fields are too long or empty' });
+        about.length > 300 ||
+        !/^[a-z0-9_]{3,20}$/.test(username)) {
+        return res.status(400).json({
+            error: 'Username must be 3-20 characters: a-z, 0-9, _'
+        });
     }
 
     try {
         const result = await pool.query(
             `UPDATE users
-             SET display_name = $1, about = $2
-             WHERE id = $3
+             SET username = $1, display_name = $2, about = $3
+             WHERE id = $4
              RETURNING id, username, display_name, about, avatar_url`,
-            [displayName, about, req.user.id]
+            [username, displayName, about, req.user.id]
         );
 
         if (!result.rows.length) {
@@ -669,11 +675,15 @@ app.put('/api/profile', authenticate, async (req, res) => {
 
         res.json({ success: true, user: result.rows[0] });
     } catch (error) {
+        if (error.code === '23505') {
+            return res.status(409).json({
+                error: 'Этот username уже занят'
+            });
+        }
         console.error('Profile update error:', error.message);
         res.status(500).json({ error: 'Server error' });
     }
 });
-
 
 app.put(
     '/api/profile/avatar',
