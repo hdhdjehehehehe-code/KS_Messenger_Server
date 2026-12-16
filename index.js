@@ -394,6 +394,44 @@ async function authenticate(req, res, next) {
     }
 }
 
+app.get('/api/users/search', authenticate, async (req, res) => {
+    try {
+        const q = String(req.query.q || '').trim().replace(/^@/, '');
+
+        if (q.length < 2 || q.length > 40) {
+            return res.status(400).json({
+                error: 'Введите от 2 до 40 символов'
+            });
+        }
+
+        const result = await pool.query(
+            `SELECT id, username, display_name, about,
+                    avatar_url, is_verified
+             FROM users
+             WHERE id <> $1
+               AND (
+                   username ILIKE $2
+                   OR display_name ILIKE $2
+               )
+             ORDER BY
+               CASE WHEN username ILIKE $3 THEN 0 ELSE 1 END,
+               display_name NULLS LAST
+             LIMIT 30`,
+            [req.user.id, `%${q}%`, q]
+        );
+
+        const users = result.rows.map(user => ({
+            ...user,
+            online: onlineUsers.has(String(user.id))
+        }));
+
+        res.json({ success: true, users });
+    } catch (error) {
+        console.error('User search error:', error.message);
+        res.status(500).json({ error: 'Server error' });
+    }
+});
+
 app.post('/api/chats/private', authenticate, async (req, res) => {
     const { phone } = req.body || {};
 
@@ -468,6 +506,80 @@ app.post('/api/chats/private', authenticate, async (req, res) => {
         }
     } catch (error) {
         console.error('Private chat error:', error.message);
+        res.status(500).json({ error: 'Server error' });
+    }
+});
+
+app.post('/api/chats/private-by-id', authenticate, async (req, res) => {
+    const { userId } = req.body || {};
+
+    if (!/^\d+$/.test(String(userId || ''))) {
+        return res.status(400).json({ error: 'Invalid user ID' });
+    }
+
+    try {
+        const target = await pool.query(
+            'SELECT id FROM users WHERE id = $1',
+            [userId]
+        );
+
+        if (!target.rows.length) {
+            return res.status(404).json({ error: 'User not found' });
+        }
+
+        const otherId = target.rows[0].id;
+
+        if (String(otherId) === String(req.user.id)) {
+            return res.status(400).json({ error: 'Cannot chat with yourself' });
+        }
+
+        const client = await pool.connect();
+
+        try {
+            await client.query('BEGIN');
+
+            const existing = await client.query(
+                `SELECT c.id
+                 FROM chats c
+                 JOIN chat_members a ON a.chat_id = c.id
+                 JOIN chat_members b ON b.chat_id = c.id
+                 WHERE c.is_group = FALSE
+                   AND a.user_id = $1
+                   AND b.user_id = $2
+                 GROUP BY c.id
+                 HAVING COUNT(*) = 2
+                 LIMIT 1`,
+                [req.user.id, otherId]
+            );
+
+            let chatId;
+
+            if (existing.rows.length) {
+                chatId = existing.rows[0].id;
+            } else {
+                const created = await client.query(
+                    'INSERT INTO chats (is_group) VALUES (FALSE) RETURNING id'
+                );
+
+                chatId = created.rows[0].id;
+
+                await client.query(
+                    `INSERT INTO chat_members (chat_id, user_id)
+                     VALUES ($1, $2), ($1, $3)`,
+                    [chatId, req.user.id, otherId]
+                );
+            }
+
+            await client.query('COMMIT');
+            res.json({ success: true, chatId, userId: otherId });
+        } catch (error) {
+            await client.query('ROLLBACK');
+            throw error;
+        } finally {
+            client.release();
+        }
+    } catch (error) {
+        console.error('Private chat by ID error:', error.message);
         res.status(500).json({ error: 'Server error' });
     }
 });
@@ -670,6 +782,7 @@ app.post('/api/auth/logout', authenticate, async (req, res) => {
 
 const httpServer = http.createServer(app);
 const wss = new WebSocketServer({ noServer: true, maxPayload: 8192 });
+const onlineUsers = new Map();
 
 httpServer.on('upgrade', async (req, socket, head) => {
     if (req.url !== '/ws') {
@@ -716,7 +829,24 @@ wss.on('connection', (ws) => {
     ws.rateWindowStart = Date.now();
     ws.messageCount = 0;
 
-    ws.send(JSON.stringify({ type: 'connected' }));
+    const userSockets = onlineUsers.get(ws.userId) || new Set();
+        userSockets.add(ws);
+        onlineUsers.set(ws.userId, userSockets);
+
+        ws.send(JSON.stringify({ type: 'connected' }));
+        ws.send(JSON.stringify({
+            type: 'presence',
+            onlineUsers: Array.from(onlineUsers.keys())
+        }));
+
+        const onlineEvent = JSON.stringify({
+            type: 'presence_update',
+            userId: ws.userId,
+            online: true
+        });
+        for (const client of wss.clients) {
+            if (client.readyState === 1) client.send(onlineEvent);
+        }
 
     ws.on('message', async (raw) => {
         try {
@@ -797,6 +927,29 @@ wss.on('connection', (ws) => {
                     type: 'error',
                     error: 'Не удалось отправить сообщение'
                 }));
+            }
+        }
+    });
+
+    ws.on('close', () => {
+        const sockets = onlineUsers.get(ws.userId);
+        if (!sockets) return;
+
+        sockets.delete(ws);
+
+        if (sockets.size === 0) {
+            onlineUsers.delete(ws.userId);
+
+            const offlineEvent = JSON.stringify({
+                type: 'presence_update',
+                userId: ws.userId,
+                online: false
+            });
+
+            for (const client of wss.clients) {
+                if (client.readyState === 1) {
+                    client.send(offlineEvent);
+                }
             }
         }
     });
