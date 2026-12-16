@@ -845,6 +845,7 @@ httpServer.on('upgrade', async (req, socket, head) => {
 });
 
 wss.on('connection', (ws) => {
+    console.log('[WS] Подключился пользователь:', ws.userId);
     ws.rateWindowStart = Date.now();
     ws.messageCount = 0;
 
@@ -868,6 +869,7 @@ wss.on('connection', (ws) => {
         }
 
     ws.on('message', async (raw) => {
+        console.log('[WS] Получен пакет от пользователя:', ws.userId);
         try {
             if (Date.now() - ws.rateWindowStart > 60000) {
                 ws.rateWindowStart = Date.now();
