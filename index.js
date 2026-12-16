@@ -541,13 +541,21 @@ app.post('/api/chats/private-by-id', authenticate, async (req, res) => {
             const existing = await client.query(
                 `SELECT c.id
                  FROM chats c
-                 JOIN chat_members a ON a.chat_id = c.id
-                 JOIN chat_members b ON b.chat_id = c.id
                  WHERE c.is_group = FALSE
-                   AND a.user_id = $1
-                   AND b.user_id = $2
-                 GROUP BY c.id
-                 HAVING COUNT(*) = 2
+                   AND EXISTS (
+                       SELECT 1 FROM chat_members
+                       WHERE chat_id = c.id AND user_id = $1
+                   )
+                   AND EXISTS (
+                       SELECT 1 FROM chat_members
+                       WHERE chat_id = c.id AND user_id = $2
+                   )
+                   AND NOT EXISTS (
+                       SELECT 1 FROM chat_members
+                       WHERE chat_id = c.id
+                         AND user_id NOT IN ($1, $2)
+                   )
+                 ORDER BY c.id ASC
                  LIMIT 1`,
                 [req.user.id, otherId]
             );
@@ -930,6 +938,10 @@ wss.on('connection', (ws) => {
                     client.send(event);
                 }
             }
+            ws.send(JSON.stringify({
+                type: 'message_sent',
+                messageId: saved.rows[0].id
+            }));
         } catch (error) {
             console.error('WebSocket message error:', error.message);
             if (ws.readyState === 1) {
