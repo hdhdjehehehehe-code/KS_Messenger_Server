@@ -803,6 +803,57 @@ const httpServer = http.createServer(app);
 const wss = new WebSocketServer({ noServer: true, maxPayload: 8192 });
 const onlineUsers = new Map();
 
+app.post('/api/chats/:id/messages', authenticate, async (req, res) => {
+    try {
+        const chatId = req.params.id;
+        const body = typeof req.body?.body === 'string'
+            ? req.body.body.trim() : '';
+
+        if (!/^\d+$/.test(chatId) || !body || body.length > 4000) {
+            return res.status(400).json({ error: 'Некорректное сообщение' });
+        }
+
+        const member = await pool.query(
+            'SELECT 1 FROM chat_members WHERE chat_id = $1 AND user_id = $2',
+            [chatId, req.user.id]
+        );
+
+        if (!member.rows.length) {
+            return res.status(403).json({ error: 'Вы не состоите в этом чате' });
+        }
+
+        const saved = await pool.query(
+            `INSERT INTO messages (chat_id, sender_id, body)
+             VALUES ($1, $2, $3)
+             RETURNING id, chat_id, sender_id, body, attachment_url, created_at`,
+            [chatId, req.user.id, body]
+        );
+
+        const message = saved.rows[0];
+
+        const members = await pool.query(
+            'SELECT user_id FROM chat_members WHERE chat_id = $1',
+            [chatId]
+        );
+
+        const allowedUsers = new Set(members.rows.map(row => String(row.user_id)));
+        const event = JSON.stringify({ type: 'message', message });
+
+        for (const [userId, sockets] of onlineUsers) {
+            if (allowedUsers.has(userId)) {
+                for (const client of sockets) {
+                    if (client.readyState === 1) client.send(event);
+                }
+            }
+        }
+
+        res.status(201).json({ success: true, message });
+    } catch (error) {
+        console.error('HTTP send message error:', error.message);
+        res.status(500).json({ error: 'Не удалось отправить сообщение' });
+    }
+});
+
 httpServer.on('upgrade', async (req, socket, head) => {
     if (req.url !== '/ws') {
         socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
