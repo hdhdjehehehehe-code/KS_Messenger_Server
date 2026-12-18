@@ -11,6 +11,7 @@ const fs = require('fs');
 const path = require('path');
 const bcrypt = require('bcryptjs');
 const pool = require('./db');
+const advent = require('./advent');
 
 const app = express();
 app.set('trust proxy', 1);
@@ -374,7 +375,7 @@ async function authenticate(req, res, next) {
         const result = await pool.query(
             `SELECT u.id, u.phone_e164, u.username,
                     u.display_name, u.about, u.is_verified,
-                    u.avatar_url
+                    u.avatar_url, u.ks_stars
              FROM sessions s
              JOIN users u ON u.id = s.user_id
              WHERE s.token_hash = $1
@@ -798,6 +799,9 @@ app.post('/api/auth/logout', authenticate, async (req, res) => {
 });
 
 
+
+app.get('/api/advent', authenticate, advent.status);
+app.post('/api/advent/claim', authenticate, advent.claim);
 
 const httpServer = http.createServer(app);
 const wss = new WebSocketServer({ noServer: true, maxPayload: 8192 });
